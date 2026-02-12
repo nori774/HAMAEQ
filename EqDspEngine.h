@@ -127,26 +127,24 @@ public:
 
     float getMagnitude(double frequency) const
     {
+        if (coeffsDirty) {
+             const_cast<EqBandProcessor*>(this)->updateCoefficientsWrapper(params.gainDb, params.gainDb, params.frequency, params.quality);
+             const_cast<EqBandProcessor*>(this)->coeffsDirty = false;
+        }
+
         float mag = 1.0f;
         int stages = getNumStages();
-        float currentGain = params.gainDb;
-        
-        auto mode = static_cast<FilterMode>(params.type);
-        float stageGainDb = currentGain;
-        if (mode == FilterMode::LowShelf || mode == FilterMode::HighShelf || mode == FilterMode::Peak)
-             stageGainDb /= static_cast<float>(stages);
-
         for (int i = 0; i < stages; ++i)
         {
-             FilterCoefs::Ptr tempCoeffs;
-             const_cast<EqBandProcessor*>(this)->updateSingleStageCoeffs(tempCoeffs, stageGainDb, params.frequency, params.quality);
-             if (tempCoeffs) mag *= (float)tempCoeffs->getMagnitudeForFrequency(frequency, (double)sampleRate);
+             if (targetCoeffsL[i]) mag *= (float)targetCoeffsL[i]->getMagnitudeForFrequency(frequency, (double)sampleRate);
         }
         return mag;
     }
 
     float getMagnitudeForGain(double freq, float gainDb)
     {
+        // For dynamic display or preview - we can't easily cache this if gain changes constantly, 
+        // but for static gain it helps.
         float mag = 1.0f;
         int stages = getNumStages();
         
@@ -207,10 +205,48 @@ public:
     }
 
     const EqBandParameters& getParams() const { return params; } 
+    void setUpdateInterval(int interval) { dynamicUpdateInterval = interval; }
+
     void resetDynamic()
     {
         currentGainOffsetL.store(0.0f, std::memory_order_relaxed);
         currentGainOffsetR.store(0.0f, std::memory_order_relaxed);
+    }
+
+    int getNumStages() const {
+        if (params.slope == 6 || params.slope == 12) return 1;
+        if (params.slope == 18 || params.slope == 24) return 2;
+        if (params.slope == 36) return 3;
+        if (params.slope == 48) return 4;
+        return 1;
+    }
+
+    void updateSingleStageCoeffs(FilterCoefs::Ptr& coeffs, float gainDb, float currentFreq, float currentQ)
+    {
+        float fs = sampleRate;
+        float freq = juce::jlimit(20.0f, fs * 0.48f, currentFreq); 
+        float q = juce::jlimit(0.1f, 15.0f, currentQ);
+        float gainLin = juce::Decibels::decibelsToGain(juce::jlimit(-36.0f, 36.0f, gainDb));
+        auto mode = static_cast<FilterMode>(params.type);
+        
+        if (params.slope == 6) {
+             switch (mode) {
+                 case FilterMode::LowCut:    coeffs = FilterCoefs::makeFirstOrderHighPass(fs, freq); break;
+                 case FilterMode::LowShelf:  coeffs = FilterCoefs::makeLowShelf(fs, freq, q, gainLin); break; 
+                 case FilterMode::Peak:      coeffs = FilterCoefs::makePeakFilter(fs, freq, q, gainLin); break;
+                 case FilterMode::HighShelf: coeffs = FilterCoefs::makeHighShelf(fs, freq, q, gainLin); break;
+                 case FilterMode::HighCut:   coeffs = FilterCoefs::makeFirstOrderLowPass(fs, freq); break;
+             }
+             return;
+        }
+
+        switch (mode) {
+            case FilterMode::LowCut:    coeffs = FilterCoefs::makeHighPass(fs, freq, q); break;
+            case FilterMode::LowShelf:  coeffs = FilterCoefs::makeLowShelf(fs, freq, q, gainLin); break;
+            case FilterMode::Peak:      coeffs = FilterCoefs::makePeakFilter(fs, freq, q, gainLin); break;
+            case FilterMode::HighShelf: coeffs = FilterCoefs::makeHighShelf(fs, freq, q, gainLin); break;
+            case FilterMode::HighCut:   coeffs = FilterCoefs::makeLowPass(fs, freq, q); break;
+        }
     }
 
 private:
@@ -224,19 +260,23 @@ private:
     juce::dsp::BallisticsFilter<float> envelopeL, envelopeR;
     std::atomic<float> currentGainOffsetL { 0.0f }, currentGainOffsetR { 0.0f };
     juce::LinearSmoothedValue<float> smoothedFreq, smoothedGain, smoothedQ;
+    int dynamicUpdateInterval = 128;
 
-    int getNumStages() const {
-        if (params.slope == 6 || params.slope == 12) return 1;
-        if (params.slope == 18 || params.slope == 24) return 2;
-        if (params.slope == 36) return 3;
-        if (params.slope == 48) return 4;
-        return 1;
-    }
+    float lastFreqCache = -1.0f, lastGainCacheL = -999.0f, lastGainCacheR = -999.0f, lastQCache = -1.0f;
+
 
     void updateCoefficientsWrapper(float gainDbL, float gainDbR, float freq, float q)
     {
+        if (std::abs(freq - lastFreqCache) < 0.001f && 
+            std::abs(gainDbL - lastGainCacheL) < 0.001f && 
+            std::abs(gainDbR - lastGainCacheR) < 0.001f && 
+            std::abs(q - lastQCache) < 0.001f)
+            return;
+
         updateChainCoefficients(targetCoeffsL, filtersL, gainDbL, freq, q);
         updateChainCoefficients(targetCoeffsR, filtersR, gainDbR, freq, q);
+        
+        lastFreqCache = freq; lastGainCacheL = gainDbL; lastGainCacheR = gainDbR; lastQCache = q;
     }
 
     void updateChainCoefficients(std::array<FilterCoefs::Ptr, 4>& coeffsArray, 
@@ -253,34 +293,6 @@ private:
         }
     }
 
-    void updateSingleStageCoeffs(FilterCoefs::Ptr& coeffs, float gainDb, float currentFreq, float currentQ)
-    {
-        float fs = sampleRate;
-        float freq = juce::jlimit(20.0f, fs * 0.44f, currentFreq); 
-        float q = juce::jlimit(0.1f, 15.0f, currentQ);
-        float gainLin = juce::Decibels::decibelsToGain(juce::jlimit(-36.0f, 36.0f, gainDb));
-        auto mode = static_cast<FilterMode>(params.type);
-        float warpedFreq = (fs / juce::MathConstants<float>::pi) * std::tan(juce::MathConstants<float>::pi * freq / fs);
-        
-        if (params.slope == 6) {
-             switch (mode) {
-                 case FilterMode::LowCut:    coeffs = FilterCoefs::makeFirstOrderHighPass(fs, freq); break;
-                 case FilterMode::LowShelf:  coeffs = FilterCoefs::makeLowShelf(fs, freq, q, gainLin); break; 
-                 case FilterMode::Peak:      coeffs = FilterCoefs::makePeakFilter(fs, freq, q, gainLin); break;
-                 case FilterMode::HighShelf: coeffs = FilterCoefs::makeHighShelf(fs, freq, q, gainLin); break;
-                 case FilterMode::HighCut:   coeffs = FilterCoefs::makeFirstOrderLowPass(fs, freq); break;
-             }
-             return;
-        }
-
-        switch (mode) {
-            case FilterMode::LowCut:    coeffs = FilterCoefs::makeHighPass(fs, warpedFreq, q); break;
-            case FilterMode::LowShelf:  coeffs = FilterCoefs::makeLowShelf(fs, warpedFreq, q, gainLin); break;
-            case FilterMode::Peak:      coeffs = FilterCoefs::makePeakFilter(fs, warpedFreq, q, gainLin); break;
-            case FilterMode::HighShelf: coeffs = FilterCoefs::makeHighShelf(fs, warpedFreq, q, gainLin); break;
-            case FilterMode::HighCut:   coeffs = FilterCoefs::makeLowPass(fs, warpedFreq, q); break;
-        }
-    }
 
     float processSampleStages(std::array<FilterType, 4>& filterArray, float sample, int stages) {
         float s = sample;
@@ -289,66 +301,114 @@ private:
     }
 
     void processMSMode(juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>& sidechainBlock, StereoMode mode,
-                      bool isDynamic, float threshLin, float rangeDb, int updateInterval, int dynSource)
+                      bool isDynamic, float threshLin, float rangeDb, int updateIntervalIn, int dynSource)
     {
         auto left = block.getChannelPointer(0); auto right = block.getChannelPointer(1);
         int numSamples = (int)block.getNumSamples(); int stages = getNumStages();
         const float* sideL = (dynSource == 1 && sidechainBlock.getNumChannels() > 0) ? sidechainBlock.getChannelPointer(0) : nullptr;
         const float* sideR = (dynSource == 1 && sidechainBlock.getNumChannels() > 1) ? sidechainBlock.getChannelPointer(1) : sideL;
         bool smoothing = smoothedFreq.isSmoothing() || smoothedGain.isSmoothing() || smoothedQ.isSmoothing();
+        int interval = dynamicUpdateInterval;
+        const float half = 0.5f;
 
-        for (int i = 0; i < numSamples; ++i) {
-            float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
-            float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
-            float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
-            float procL = 0.5f * (left[i] + right[i]); float procR = 0.5f * (left[i] - right[i]);
+        if (mode == StereoMode::Mid) {
+            for (int i = 0; i < numSamples; ++i) {
+                float m = half * (left[i] + right[i]); float s = half * (left[i] - right[i]);
+                float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
+                float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
+                float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
+                
+                if (isDynamic) {
+                    float detect = std::abs(m);
+                    if (dynSource == 1 && sideL) detect = half * std::abs(sideL[i] + (sideR ? sideR[i] : sideL[i]));
+                    float lvl = envelopeL.processSample(0, detect);
+                    float gainOffset = (lvl > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvl - threshLin) / threshLin)) : 0.0f;
+                    currentGainOffsetL.store(gainOffset, std::memory_order_relaxed);
+                    if (i % interval == 0) updateCoefficientsWrapper(curGain + gainOffset, curGain + gainOffset, curFreq, curQ);
+                } else if (smoothing && i % interval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
 
-            if (isDynamic) {
-                float detect = (mode == StereoMode::Mid) ? std::abs(procL) : std::abs(procR);
-                if (dynSource == 1 && sideL) detect = 0.5f * std::abs(sideL[i] + (sideR ? sideR[i] : sideL[i]));
-                float lvl = (mode == StereoMode::Mid) ? envelopeL.processSample(0, detect) : envelopeR.processSample(0, detect);
-                float gainOffset = 0.0f;
-                if (lvl > threshLin) gainOffset = juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvl - threshLin) / threshLin));
-                if (mode == StereoMode::Mid) currentGainOffsetL.store(gainOffset, std::memory_order_relaxed);
-                else currentGainOffsetR.store(gainOffset, std::memory_order_relaxed);
-                if (i % updateInterval == 0) updateCoefficientsWrapper(curGain + gainOffset, curGain + gainOffset, curFreq, curQ);
-            } else if (smoothing && i % updateInterval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
+                m = processSampleStages(filtersL, m, stages);
+                left[i] = m + s; right[i] = m - s;
+            }
+        } else { // Side
+            for (int i = 0; i < numSamples; ++i) {
+                float m = half * (left[i] + right[i]); float s = half * (left[i] - right[i]);
+                float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
+                float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
+                float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
+                
+                if (isDynamic) {
+                    float detect = std::abs(s);
+                    if (dynSource == 1 && sideL) detect = half * std::abs(sideL[i] - (sideR ? sideR[i] : sideL[i]));
+                    float lvl = envelopeR.processSample(0, detect);
+                    float gainOffset = (lvl > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvl - threshLin) / threshLin)) : 0.0f;
+                    currentGainOffsetR.store(gainOffset, std::memory_order_relaxed);
+                    if (i % interval == 0) updateCoefficientsWrapper(curGain + gainOffset, curGain + gainOffset, curFreq, curQ);
+                } else if (smoothing && i % interval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
 
-            if (mode == StereoMode::Mid) procL = processSampleStages(filtersL, procL, stages);
-            else procR = processSampleStages(filtersR, procR, stages);
-            left[i] = procL + procR; right[i] = procL - procR;
+                s = processSampleStages(filtersR, s, stages);
+                left[i] = m + s; right[i] = m - s;
+            }
         }
     }
 
     void processStereoMode(juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>& sidechainBlock, StereoMode mode,
-                          bool isDynamic, float threshLin, float rangeDb, int updateInterval, int dynSource)
+                          bool isDynamic, float threshLin, float rangeDb, int updateIntervalIn, int dynSource)
     {
         auto left = block.getChannelPointer(0); auto right = block.getChannelPointer(1);
         int numSamples = (int)block.getNumSamples(); int stages = getNumStages();
         const float* sideL = (dynSource == 1 && sidechainBlock.getNumChannels() > 0) ? sidechainBlock.getChannelPointer(0) : nullptr;
         const float* sideR = (dynSource == 1 && sidechainBlock.getNumChannels() > 1) ? sidechainBlock.getChannelPointer(1) : sideL;
         bool smoothing = smoothedFreq.isSmoothing() || smoothedGain.isSmoothing() || smoothedQ.isSmoothing();
+        int interval = dynamicUpdateInterval;
 
-        for (int i = 0; i < numSamples; ++i) {
-            float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
-            float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
-            float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
-            float procL = left[i], procR = right[i];
-
-            if (isDynamic) {
-                float detectL = std::abs(procL), detectR = std::abs(procR);
-                if (dynSource == 1 && sideL) { detectL = std::abs(sideL[i]); detectR = std::abs(sideR ? sideR[i] : sideL[i]); }
-                float lvlL = envelopeL.processSample(0, detectL), lvlR = envelopeR.processSample(0, detectR);
-                float gainOffsetL = (lvlL > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvlL - threshLin) / threshLin)) : 0.0f;
-                float gainOffsetR = (lvlR > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvlR - threshLin) / threshLin)) : 0.0f;
-                currentGainOffsetL.store(gainOffsetL, std::memory_order_relaxed); currentGainOffsetR.store(gainOffsetR, std::memory_order_relaxed);
-                if (i % updateInterval == 0) updateCoefficientsWrapper(curGain + gainOffsetL, curGain + gainOffsetR, curFreq, curQ);
-            } else if (smoothing && i % updateInterval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
-
-            if (mode == StereoMode::Stereo) { procL = processSampleStages(filtersL, procL, stages); procR = processSampleStages(filtersR, procR, stages); }
-            else if (mode == StereoMode::Left) procL = processSampleStages(filtersL, procL, stages);
-            else if (mode == StereoMode::Right) procR = processSampleStages(filtersR, procR, stages);
-            left[i] = procL; right[i] = procR;
+        if (mode == StereoMode::Stereo) {
+            for (int i = 0; i < numSamples; ++i) {
+                float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
+                float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
+                float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
+                if (isDynamic) {
+                    float detectL = std::abs(left[i]), detectR = std::abs(right[i]);
+                    if (dynSource == 1 && sideL) { detectL = std::abs(sideL[i]); detectR = std::abs(sideR ? sideR[i] : sideL[i]); }
+                    float lvlL = envelopeL.processSample(0, detectL), lvlR = envelopeR.processSample(0, detectR);
+                    float offL = (lvlL > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvlL - threshLin) / threshLin)) : 0.0f;
+                    float offR = (lvlR > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvlR - threshLin) / threshLin)) : 0.0f;
+                    currentGainOffsetL.store(offL, std::memory_order_relaxed); currentGainOffsetR.store(offR, std::memory_order_relaxed);
+                    if (i % interval == 0) updateCoefficientsWrapper(curGain + offL, curGain + offR, curFreq, curQ);
+                } else if (smoothing && i % interval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
+                left[i] = processSampleStages(filtersL, left[i], stages);
+                right[i] = processSampleStages(filtersR, right[i], stages);
+            }
+        } else if (mode == StereoMode::Left) {
+            for (int i = 0; i < numSamples; ++i) {
+                float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
+                float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
+                float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
+                if (isDynamic) {
+                    float detect = std::abs(left[i]);
+                    if (dynSource == 1 && sideL) detect = std::abs(sideL[i]);
+                    float lvl = envelopeL.processSample(0, detect);
+                    float off = (lvl > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvl - threshLin) / threshLin)) : 0.0f;
+                    currentGainOffsetL.store(off, std::memory_order_relaxed);
+                    if (i % interval == 0) updateCoefficientsWrapper(curGain + off, curGain + off, curFreq, curQ);
+                } else if (smoothing && i % interval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
+                left[i] = processSampleStages(filtersL, left[i], stages);
+            }
+        } else { // Right
+            for (int i = 0; i < numSamples; ++i) {
+                float curFreq = smoothing ? smoothedFreq.getNextValue() : params.frequency;
+                float curGain = smoothing ? smoothedGain.getNextValue() : params.gainDb;
+                float curQ = smoothing ? smoothedQ.getNextValue() : params.quality;
+                if (isDynamic) {
+                    float detect = std::abs(right[i]);
+                    if (dynSource == 1 && sideR) detect = std::abs(sideR[i]);
+                    float lvl = envelopeR.processSample(0, detect);
+                    float off = (lvl > threshLin) ? juce::jlimit(-24.0f, 24.0f, rangeDb * ((lvl - threshLin) / threshLin)) : 0.0f;
+                    currentGainOffsetR.store(off, std::memory_order_relaxed);
+                    if (i % interval == 0) updateCoefficientsWrapper(curGain + off, curGain + off, curFreq, curQ);
+                } else if (smoothing && i % interval == 0) updateCoefficientsWrapper(curGain, curGain, curFreq, curQ);
+                right[i] = processSampleStages(filtersR, right[i], stages);
+            }
         }
     }
 };
@@ -397,7 +457,7 @@ public:
         
         if (changed) {
             setupLinearPhase();
-            firDirty = true;
+            firDirtyLoad = true;
         }
     }
 
@@ -510,42 +570,40 @@ public:
 
     void processSolo(juce::dsp::AudioBlock<float>& block)
     {
-        auto left = block.getChannelPointer(0);
-        auto right = block.getChannelPointer(1);
+        auto left = block.getChannelPointer(0); auto right = block.getChannelPointer(1);
         int numSamples = (int)block.getNumSamples();
-        bool isStereoBand = (soloBandIndex <= 7);
-        bool isMidBand = (soloBandIndex >= 8 && soloBandIndex <= 15);
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            float l = left[i], r = right[i];
-            if (isStereoBand) {
-                left[i] = soloFilterL.processSample(l);
-                right[i] = soloFilterR.processSample(r);
-            } else {
-                float m = 0.5f * (l + r), s = 0.5f * (l - r);
-                if (isMidBand) { m = soloFilterL.processSample(m); s = 0.0f; }
-                else { s = soloFilterR.processSample(s); m = 0.0f; }
-                left[i] = m + s; right[i] = m - s;
+        if (soloBandIndex <= 7) { // Stereo
+            for (int i = 0; i < numSamples; ++i) {
+                left[i] = soloFilterL.processSample(left[i]);
+                right[i] = soloFilterR.processSample(right[i]);
+            }
+        } else if (soloBandIndex <= 15) { // Mid
+            const float half = 0.5f;
+            for (int i = 0; i < numSamples; ++i) {
+                float m = soloFilterL.processSample(half * (left[i] + right[i]));
+                left[i] = m; right[i] = m;
+            }
+        } else { // Side
+            const float half = 0.5f;
+            for (int i = 0; i < numSamples; ++i) {
+                float s = soloFilterR.processSample(half * (left[i] - right[i]));
+                left[i] = s; right[i] = s;
             }
         }
     }
 
     void applyAutoGain(juce::dsp::AudioBlock<float>& block)
     {
-        auto left = block.getChannelPointer(0);
-        auto right = block.getChannelPointer(1);
+        auto left = block.getChannelPointer(0); auto right = block.getChannelPointer(1);
         int numSamples = (int)block.getNumSamples();
         for (int i = 0; i < numSamples; ++i)
         {
             float outL = outRmsL.processSample(0, std::abs(left[i]));
             float outR = outRmsR.processSample(0, std::abs(right[i]));
-            float targetGainL = (outL > 0.0001f) ? (currentInRmsL / outL) : 1.0f;
-            float targetGainR = (outR > 0.0001f) ? (currentInRmsR / outR) : 1.0f;
-            targetGainL = juce::jlimit(0.25f, 4.0f, targetGainL);
-            targetGainR = juce::jlimit(0.25f, 4.0f, targetGainR);
-            left[i] *= gainSmoothL.processSample(0, targetGainL);
-            right[i] *= gainSmoothR.processSample(0, targetGainR);
+            float targetL = (outL > 0.0001f) ? (currentInRmsL / outL) : 1.0f;
+            float targetR = (outR > 0.0001f) ? (currentInRmsR / outR) : 1.0f;
+            left[i] *= gainSmoothL.processSample(0, juce::jlimit(0.25f, 4.0f, targetL));
+            right[i] *= gainSmoothR.processSample(0, juce::jlimit(0.25f, 4.0f, targetR));
         }
     }
 
